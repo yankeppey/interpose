@@ -61,6 +61,8 @@ dependencies {
     // Signs a leaf certificate per intercepted host. Neither the JDK nor Android has a
     // public API for minting an X.509 certificate, so this is doing real work.
     api(libs.okhttp.tls)
+    // `api`: the recorded traffic is also handed out as Flows.
+    api(libs.kotlinx.coroutines.core)
 
     // compileOnly, both: Interpose should impose no version on a consumer.
     //

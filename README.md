@@ -34,9 +34,11 @@ Interpose.install {
 ```
 
 ```kotlin
-@Test fun theAppRegistersTheSession() {
-    val request = Interpose.proxy().awaitExchange(timeoutMs = 10_000) {
-        it.host == "api.example.com" && it.path == "/v1/session"
+@Test fun theAppRegistersTheSession() = runBlocking {
+    val request = withTimeoutOrNull(10.seconds) {
+        Interpose.proxy().exchangeFlow.first {
+            it.host == "api.example.com" && it.path == "/v1/session"
+        }
     }
 
     assertThat(request).isNotNull()
@@ -44,6 +46,11 @@ Interpose.install {
     assertThat(request.status).isEqualTo(200)
 }
 ```
+
+`exchangeFlow` replays what was recorded before going live, so `first { … }` also matches a
+request made before the test began. `exchanges()` is the log so far; `connections()` and
+`connectionFlow` are the same per connection. Under `runTest`, `withTimeout` runs on virtual
+time and expires at once — wrap the wait in `withContext(Dispatchers.Default)` there.
 
 All of that assembled and running — app, CA, trust config, runner, test — is in
 [`example/`](example).

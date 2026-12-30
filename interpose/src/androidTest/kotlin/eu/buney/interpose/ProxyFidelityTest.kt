@@ -2,6 +2,9 @@ package eu.buney.interpose
 
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -27,6 +30,7 @@ import java.net.Proxy
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.SECONDS
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * The regression that is this library's reason to exist: an intercepted connection
@@ -301,7 +305,9 @@ class ProxyFidelityTest {
         val response = client.newCall(Request.Builder().url(originUrl("/v1/ping")).build()).execute()
         assertEquals("direct", response.use { it.body!!.string() })
 
-        val connection = proxy.awaitConnection(TIMEOUT_SECONDS * 1_000) { it.host == LOOPBACK }
+        val connection = runBlocking {
+            withTimeoutOrNull(TIMEOUT_SECONDS.seconds) { proxy.connectionFlow.first { it.host == LOOPBACK } }
+        }
         assertNotNull("The tunnelled connection was not recorded", connection)
         assertEquals(false, connection!!.intercepted)
         // Tunnelled means the proxy never handshook, so it has no ALPN result to report.
@@ -364,7 +370,7 @@ class ProxyFidelityTest {
     private fun originUrl(path: String) = "https://$LOOPBACK:${origin.port}$path"
 
     private fun awaitExchange(predicate: (CapturedExchange) -> Boolean): CapturedExchange =
-        requireNotNull(proxy.awaitExchange(TIMEOUT_SECONDS * 1_000, predicate)) {
+        requireNotNull(runBlocking { withTimeoutOrNull(TIMEOUT_SECONDS.seconds) { proxy.exchangeFlow.first(predicate) } }) {
             "No matching exchange. Seen: ${proxy.exchanges()}"
         }
 

@@ -1,6 +1,9 @@
 package eu.buney.interpose
 
 import android.util.Log
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import okhttp3.Protocol
 import okhttp3.internal.http2.Http2Connection
 import java.io.IOException
@@ -11,7 +14,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
@@ -75,9 +77,9 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
     private val certificateAuthority = config.certificateAuthorityOrNull()
     private val relay = UpstreamRelay(config.buildUpstreamClient())
 
-    private val recorded = Collections.synchronizedList(mutableListOf<CapturedConnection>())
-    private val recordedExchanges = Collections.synchronizedList(mutableListOf<CapturedExchange>())
-    private val waiters = Collections.synchronizedList(mutableListOf<Waiter>())
+    // Unbounded replay is the log; it also makes tryEmit never wait on a slow collector.
+    private val recordedConnections = MutableSharedFlow<CapturedConnection>(replay = Int.MAX_VALUE)
+    private val recordedExchanges = MutableSharedFlow<CapturedExchange>(replay = Int.MAX_VALUE)
 
     /**
      * h2 connections outlive the accept-loop task that created them — the codec keeps
@@ -146,46 +148,20 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
     }
 
     /** Every connection seen so far, intercepted or tunnelled, oldest first. */
-    public fun connections(): List<CapturedConnection> =
-        synchronized(recorded) { recorded.toList() }
+    public fun connections(): List<CapturedConnection> = recordedConnections.replayCache
 
     /** Every request seen so far on an intercepted connection, oldest first. */
-    public fun exchanges(): List<CapturedExchange> =
-        synchronized(recordedExchanges) { recordedExchanges.toList() }
+    public fun exchanges(): List<CapturedExchange> = recordedExchanges.replayCache
+
+    /** [connections], then each new one as it is made. Never completes. */
+    public val connectionFlow: Flow<CapturedConnection> = recordedConnections.asSharedFlow()
 
     /**
-     * Waits for an intercepted request matching [predicate], returning it or null on
-     * timeout. Checks what has already been recorded first, since a request made during
-     * `Application.onCreate` arrives long before any test body runs.
+     * [exchanges], then each new one as it is recorded, each exactly once. Never completes.
+     * Avoid `Dispatchers.Unconfined`: the collector would run inside the app's request. Under
+     * `runTest`, `withTimeout` counts virtual time and expires at once; wait on `Dispatchers.Default`.
      */
-    public fun awaitExchange(
-        timeoutMs: Long,
-        predicate: (CapturedExchange) -> Boolean,
-    ): CapturedExchange? {
-        synchronized(recordedExchanges) {
-            recordedExchanges.firstOrNull(predicate)?.let { return it }
-        }
-        val waiter = Waiter(predicate)
-        waiters.add(waiter)
-        return try {
-            if (waiter.latch.await(timeoutMs, TimeUnit.MILLISECONDS)) waiter.hit else null
-        } finally {
-            waiters.remove(waiter)
-        }
-    }
-
-    /** As [awaitExchange], but at connection level, so it also sees tunnelled hosts. */
-    public fun awaitConnection(
-        timeoutMs: Long,
-        predicate: (CapturedConnection) -> Boolean,
-    ): CapturedConnection? {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            synchronized(recorded) { recorded.firstOrNull(predicate) }?.let { return it }
-            Thread.sleep(POLL_MS)
-        }
-        return null
-    }
+    public val exchangeFlow: Flow<CapturedExchange> = recordedExchanges.asSharedFlow()
 
     private fun acceptLoop(socket: ServerSocket) {
         while (!socket.isClosed) {
@@ -356,17 +332,14 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
     }
 
     private fun record(connection: CapturedConnection): CapturedConnection {
-        synchronized(recorded) { recorded.add(connection) }
+        recordedConnections.tryEmit(connection)
         if (!connection.intercepted) Log.i(TAG, "[tunnel] ${connection.host}:${connection.port}")
         return connection
     }
 
     private fun record(exchange: CapturedExchange) {
-        synchronized(recordedExchanges) { recordedExchanges.add(exchange) }
+        recordedExchanges.tryEmit(exchange)
         Log.i(TAG, "$exchange")
-        synchronized(waiters) { waiters.toList() }
-            .filter { it.hit == null && it.predicate(exchange) }
-            .forEach { it.hit = exchange; it.latch.countDown() }
     }
 
     /**
@@ -402,16 +375,9 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
 
     private fun now() = System.currentTimeMillis()
 
-    private class Waiter(val predicate: (CapturedExchange) -> Boolean) {
-        val latch = CountDownLatch(1)
-
-        @Volatile
-        var hit: CapturedExchange? = null
-    }
-
     // `val`, not `const val`, deliberately: a `const` in a companion is lifted to a
     // public static field on the enclosing class whatever the companion's own visibility
-    // is, so `private` here buys nothing at the JVM level and these ten would sit in the
+    // is, so `private` here buys nothing at the JVM level and these nine would sit in the
     // published ABI — binding us to every buffer size and timeout we picked. The ABI dump
     // is what noticed.
     private companion object {
@@ -421,7 +387,6 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
         val BUFFER_BYTES = 16 * 1024
         val MAX_LINE_BYTES = 8 * 1024
         val RELAY_TIMEOUT_MS = 60_000L
-        val POLL_MS = 100L
         val HTTPS_PORT = 443
         val HTTP_PORT = 80
         val ESTABLISHED = "HTTP/1.1 200 Connection Established\r\n\r\n"

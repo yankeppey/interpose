@@ -4,6 +4,9 @@ import android.util.Log
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import eu.buney.interpose.Interpose
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -26,20 +29,20 @@ import org.junit.runner.RunWith
 class ExampleCaptureTest {
 
     @Test
-    fun bothTheAppsOwnClientAndItsWebViewAreCaptured() {
+    fun bothTheAppsOwnClientAndItsWebViewAreCaptured() = runBlocking {
         // If this fails, the runner never ran: check testInstrumentationRunner.
         assertTrue("Interpose is not installed", Interpose.isInstalled())
         val proxy = Interpose.proxy()
 
         ActivityScenario.launch(MainActivity::class.java).use {
-            // awaitExchange returns null on timeout; say which leg went missing rather
+            // Null on timeout; say which leg went missing rather
             // than letting it surface as "expected 200 but was null".
             val fromOkHttp = requireNotNull(
-                proxy.awaitExchange(CLIENT_TIMEOUT_MS) { it.params["from"] == "okhttp" }
+                withTimeoutOrNull(CLIENT_TIMEOUT_MS) { proxy.exchangeFlow.first { it.params["from"] == "okhttp" } }
             ) { "nothing captured from the app's OkHttpClient within ${CLIENT_TIMEOUT_MS}ms" }
 
             val fromWebView = requireNotNull(
-                proxy.awaitExchange(WEBVIEW_TIMEOUT_MS) { it.params["from"] == "webview" }
+                withTimeoutOrNull(WEBVIEW_TIMEOUT_MS) { proxy.exchangeFlow.first { it.params["from"] == "webview" } }
             ) { "nothing captured from the WebView within ${WEBVIEW_TIMEOUT_MS}ms" }
 
             Log.i(TAG, "okhttp:  $fromOkHttp")
