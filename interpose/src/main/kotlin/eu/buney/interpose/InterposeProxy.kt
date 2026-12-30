@@ -1,17 +1,19 @@
 package eu.buney.interpose
 
 import android.util.Log
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import okhttp3.Protocol
 import okhttp3.internal.http2.Http2Connection
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
@@ -75,9 +77,9 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
     private val certificateAuthority = config.certificateAuthorityOrNull()
     private val relay = UpstreamRelay(config.buildUpstreamClient())
 
-    private val recorded = Collections.synchronizedList(mutableListOf<CapturedConnection>())
-    private val recordedExchanges = Collections.synchronizedList(mutableListOf<CapturedExchange>())
-    private val waiters = Collections.synchronizedList(mutableListOf<Waiter>())
+    // Unbounded replay is the log; it also makes tryEmit never wait on a slow collector.
+    private val recordedConnections = MutableSharedFlow<CapturedConnection>(replay = Int.MAX_VALUE)
+    private val recordedExchanges = MutableSharedFlow<CapturedExchange>(replay = Int.MAX_VALUE)
 
     /**
      * h2 connections outlive the accept-loop task that created them — the codec keeps
@@ -145,46 +147,32 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
         workers.shutdownNow()
     }
 
-    /** Every connection seen so far, intercepted or tunnelled, oldest first. */
-    public fun connections(): List<CapturedConnection> =
-        synchronized(recorded) { recorded.toList() }
+    /** Every connection recorded since the last [clear], intercepted or tunnelled, oldest first. */
+    public fun connections(): List<CapturedConnection> = recordedConnections.replayCache
 
-    /** Every request seen so far on an intercepted connection, oldest first. */
-    public fun exchanges(): List<CapturedExchange> =
-        synchronized(recordedExchanges) { recordedExchanges.toList() }
+    /** Every request recorded since the last [clear] on an intercepted connection, oldest first. */
+    public fun exchanges(): List<CapturedExchange> = recordedExchanges.replayCache
+
+    /** [connections], then each new one as it is made. Never completes. */
+    public val connectionFlow: Flow<CapturedConnection> = recordedConnections.asSharedFlow()
 
     /**
-     * Waits for an intercepted request matching [predicate], returning it or null on
-     * timeout. Checks what has already been recorded first, since a request made during
-     * `Application.onCreate` arrives long before any test body runs.
+     * [exchanges], then each new one as it is recorded, each exactly once. Never completes.
+     * Avoid `Dispatchers.Unconfined`: the collector would run inside the app's request. Under
+     * `runTest`, `withTimeout` counts virtual time and expires at once; wait on `Dispatchers.Default`.
      */
-    public fun awaitExchange(
-        timeoutMs: Long,
-        predicate: (CapturedExchange) -> Boolean,
-    ): CapturedExchange? {
-        synchronized(recordedExchanges) {
-            recordedExchanges.firstOrNull(predicate)?.let { return it }
-        }
-        val waiter = Waiter(predicate)
-        waiters.add(waiter)
-        return try {
-            if (waiter.latch.await(timeoutMs, TimeUnit.MILLISECONDS)) waiter.hit else null
-        } finally {
-            waiters.remove(waiter)
-        }
-    }
+    public val exchangeFlow: Flow<CapturedExchange> = recordedExchanges.asSharedFlow()
 
-    /** As [awaitExchange], but at connection level, so it also sees tunnelled hosts. */
-    public fun awaitConnection(
-        timeoutMs: Long,
-        predicate: (CapturedConnection) -> Boolean,
-    ): CapturedConnection? {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            synchronized(recorded) { recorded.firstOrNull(predicate) }?.let { return it }
-            Thread.sleep(POLL_MS)
-        }
-        return null
+    /**
+     * Forgets every connection and exchange recorded so far. Recording continues and running
+     * collectors are unaffected; the buffered response bodies a long suite piles up are freed.
+     * It bounds history, not traffic: a request already in flight is recorded after this returns.
+     */
+    // Experimental in name only: unchanged since SharedFlow appeared.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    public fun clear() {
+        recordedConnections.resetReplayCache()
+        recordedExchanges.resetReplayCache()
     }
 
     private fun acceptLoop(socket: ServerSocket) {
@@ -211,9 +199,9 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
             if (parts.size < 3) return
 
             handedOff = if (parts[0].equals("CONNECT", ignoreCase = true)) {
-                connect(client, input, parts[1], requestLine)
+                connect(client, parts[1], requestLine)
             } else {
-                forwardCleartext(client, input, parts[1], requestLine, headerBytes)
+                forwardCleartext(client, parts[1], requestLine, headerBytes)
                 false
             }
         } catch (e: Exception) {
@@ -228,7 +216,6 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
     /** Returns true if ownership of [client] moved to something that outlives this call. */
     private fun connect(
         client: Socket,
-        input: InputStream,
         target: String,
         requestLine: String,
     ): Boolean {
@@ -244,14 +231,7 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
 
         if (intercept) return interceptTls(client, host, port, connection)
 
-        Socket(host, port).use { upstreamSocket ->
-            relay(
-                input,
-                upstreamSocket.getOutputStream(),
-                upstreamSocket.getInputStream(),
-                client.getOutputStream(),
-            )
-        }
+        Socket(host, port).use { upstream -> relay(client, upstream) }
         return false
     }
 
@@ -303,7 +283,6 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
 
     private fun forwardCleartext(
         client: Socket,
-        input: InputStream,
         target: String,
         requestLine: String,
         headerBytes: ByteArray,
@@ -314,59 +293,35 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
         val port = authority.substringAfter(':', "$HTTP_PORT").toIntOrNull() ?: HTTP_PORT
         record(CapturedConnection(host, port, requestLine, intercepted = false, atMs = now()))
 
-        Socket(host, port).use { upstreamSocket ->
-            upstreamSocket.getOutputStream().apply {
-                write("$requestLine\r\n".toByteArray())
-                write(headerBytes)
-                flush()
-            }
-            relay(
-                input,
-                upstreamSocket.getOutputStream(),
-                upstreamSocket.getInputStream(),
-                client.getOutputStream(),
-            )
+        Socket(host, port).use { upstream ->
+            upstream.getOutputStream().write("$requestLine\r\n".toByteArray(HEADER_CHARSET) + headerBytes)
+            relay(client, upstream)
         }
     }
 
-    /** Pumps both directions until either side closes. */
-    private fun relay(
-        clientIn: InputStream,
-        upstreamOut: OutputStream,
-        upstreamIn: InputStream,
-        clientOut: OutputStream,
-    ) {
-        val up = workers.submit { copy(clientIn, upstreamOut) }
-        copy(upstreamIn, clientOut)
+    /** Pumps both directions, each until its sender is done. */
+    private fun relay(client: Socket, upstream: Socket) {
+        val up = workers.submit { pump(client, upstream) }
+        pump(upstream, client)
         up.get(RELAY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
     }
 
-    private fun copy(from: InputStream, to: OutputStream) {
-        try {
-            val buffer = ByteArray(BUFFER_BYTES)
-            while (true) {
-                val read = from.read(buffer)
-                if (read == -1) break
-                to.write(buffer, 0, read)
-                to.flush()
-            }
-        } catch (_: Exception) {
-            // Either end closing mid-relay is the normal way a connection ends.
-        }
+    /** Copies until [from] ends, then passes the end on: a body may be delimited by it. */
+    private fun pump(from: Socket, to: Socket) {
+        // Either end resetting mid-relay is a normal way for a connection to end.
+        runCatching { from.getInputStream().copyTo(to.getOutputStream(), BUFFER_BYTES) }
+        runCatching { to.shutdownOutput() }
     }
 
     private fun record(connection: CapturedConnection): CapturedConnection {
-        synchronized(recorded) { recorded.add(connection) }
+        recordedConnections.tryEmit(connection)
         if (!connection.intercepted) Log.i(TAG, "[tunnel] ${connection.host}:${connection.port}")
         return connection
     }
 
     private fun record(exchange: CapturedExchange) {
-        synchronized(recordedExchanges) { recordedExchanges.add(exchange) }
+        recordedExchanges.tryEmit(exchange)
         Log.i(TAG, "$exchange")
-        synchronized(waiters) { waiters.toList() }
-            .filter { it.hit == null && it.predicate(exchange) }
-            .forEach { it.hit = exchange; it.latch.countDown() }
     }
 
     /**
@@ -384,7 +339,7 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
             val c = input.read()
             if (c == -1) return line.takeIf { it.isNotEmpty() }?.toString()
             if (c == '\n'.code) return line.toString().removeSuffix("\r")
-            line.append(c.toChar())
+            line.append(c.toChar()) // Latin-1: one char per byte, so forwarding is exact.
             if (line.length > MAX_LINE_BYTES) return line.toString()
         }
     }
@@ -397,21 +352,14 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
             out.append(line).append("\r\n")
             if (line.isEmpty()) break
         }
-        return out.toString().toByteArray()
+        return out.toString().toByteArray(HEADER_CHARSET)
     }
 
     private fun now() = System.currentTimeMillis()
 
-    private class Waiter(val predicate: (CapturedExchange) -> Boolean) {
-        val latch = CountDownLatch(1)
-
-        @Volatile
-        var hit: CapturedExchange? = null
-    }
-
     // `val`, not `const val`, deliberately: a `const` in a companion is lifted to a
     // public static field on the enclosing class whatever the companion's own visibility
-    // is, so `private` here buys nothing at the JVM level and these ten would sit in the
+    // is, so `private` here buys nothing at the JVM level and these nine would sit in the
     // published ABI — binding us to every buffer size and timeout we picked. The ABI dump
     // is what noticed.
     private companion object {
@@ -421,9 +369,9 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
         val BUFFER_BYTES = 16 * 1024
         val MAX_LINE_BYTES = 8 * 1024
         val RELAY_TIMEOUT_MS = 60_000L
-        val POLL_MS = 100L
         val HTTPS_PORT = 443
         val HTTP_PORT = 80
         val ESTABLISHED = "HTTP/1.1 200 Connection Established\r\n\r\n"
+        val HEADER_CHARSET = Charsets.ISO_8859_1
     }
 }

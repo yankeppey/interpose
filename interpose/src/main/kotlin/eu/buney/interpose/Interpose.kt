@@ -19,7 +19,7 @@ import java.net.URI
  *     intercept("api.example.com")
  * }
  * // …app runs…
- * val request = Interpose.proxy().awaitExchange(10_000) { it.path == "/v1/session" }
+ * val request = Interpose.proxy().exchangeFlow.first { it.path == "/v1/session" }
  * ```
  *
  * ## Two calls, because Android has two proxy worlds

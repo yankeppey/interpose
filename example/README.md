@@ -19,7 +19,7 @@ negotiation. (Interpose's own suite is self-contained and uses `MockWebServer`.)
 | [`build.gradle.kts`](build.gradle.kts) | `testInstrumentationRunner`, and Interpose at `androidTest` scope only |
 | [`src/debug/`](src/debug) | the trust anchor, in a debug-only network security config and a debug-only manifest overlay |
 | [`ExampleApplication`](src/main/kotlin/eu/buney/interpose/example/ExampleApplication.kt) | the client that is built before any test code runs — the reason the runner exists |
-| [`ExampleCaptureTest`](src/androidTest/kotlin/eu/buney/interpose/example/ExampleCaptureTest.kt) | the whole of the test-side API: `Interpose.proxy().awaitExchange { … }` |
+| [`ExampleCaptureTest`](src/androidTest/kotlin/eu/buney/interpose/example/ExampleCaptureTest.kt) | the whole of the test-side API: `Interpose.proxy().exchangeFlow.first { … }` |
 
 ## About the committed CA
 

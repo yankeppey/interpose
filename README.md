@@ -13,16 +13,16 @@ process, no `VpnService`.
 
 It keeps HTTP/2.
 
-> ## ⚠️ Experimental — `0.1.0`
+> ## ⚠️ Experimental — `0.2.0`
 >
-> First release. **There are no API-stability guarantees** — anything here may change or be
+> **There are no API-stability guarantees** — anything here may change or be
 > removed between versions, without deprecation. The blast radius is a test suite rather
 > than a shipped app, since this is a test-scope dependency that cannot reach a release
 > build; the part most likely to move is the HTTP/2 path, which drives
 > `okhttp3.internal.http2` and so inherits that API's lack of any compatibility promise.
 
 ```kotlin
-androidTestImplementation("eu.buney.interpose:interpose-android:0.1.0")
+androidTestImplementation("eu.buney.interpose:interpose-android:0.2.0")
 ```
 
 ```kotlin
@@ -34,9 +34,11 @@ Interpose.install {
 ```
 
 ```kotlin
-@Test fun theAppRegistersTheSession() {
-    val request = Interpose.proxy().awaitExchange(timeoutMs = 10_000) {
-        it.host == "api.example.com" && it.path == "/v1/session"
+@Test fun theAppRegistersTheSession() = runBlocking {
+    val request = withTimeoutOrNull(10.seconds) {
+        Interpose.proxy().exchangeFlow.first {
+            it.host == "api.example.com" && it.path == "/v1/session"
+        }
     }
 
     assertThat(request).isNotNull()
@@ -44,6 +46,11 @@ Interpose.install {
     assertThat(request.status).isEqualTo(200)
 }
 ```
+
+`exchangeFlow` replays what was recorded before going live, so `first { … }` also matches a
+request made before the test began. `exchanges()` is the log so far; `connections()` and
+`connectionFlow` are the same per connection. Under `runTest`, `withTimeout` runs on virtual
+time and expires at once — wrap the wait in `withContext(Dispatchers.Default)` there.
 
 All of that assembled and running — app, CA, trust config, runner, test — is in
 [`example/`](example).
@@ -198,6 +205,26 @@ What you get back, per request:
 | `requestHeaders`, `responseHeaders` | `okhttp3.Headers`, so lookups are case-insensitive |
 | `requestBody`, `responseBody` | decoded as UTF-8 for reading; the bytes forwarded upstream are untouched |
 | `clientProtocol`, `upstreamProtocol` | `h2` or `http/1.1`, per leg — assert on these if fidelity matters, because a downgrade is invisible in the contents |
+
+## Clearing between tests
+
+The proxy records for the life of the process, so by the third test `exchanges()` holds the
+first two tests' traffic as well. `InterposeProxy.clear()` starts the log over:
+
+```kotlin
+@Before fun forgetEarlierTraffic() {
+    Interpose.proxyOrNull()?.clear()
+}
+```
+
+`proxyOrNull()` keeps this a no-op when Interpose was not installed. Clearing also frees the
+response bodies, which are buffered whole. It drops what the app sent before the test too,
+`Application.onCreate` included; to keep that and still look only forward, skip what is
+already there: `exchangeFlow.drop(exchanges().size)`.
+
+**It bounds history, not traffic.** A request already in flight is recorded after the clear,
+so work a previous test left running still shows up — clearing resets what was *recorded*,
+but only your test can stop what is *running*.
 
 ## Limits
 
