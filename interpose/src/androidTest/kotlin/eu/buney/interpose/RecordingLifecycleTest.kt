@@ -3,6 +3,7 @@ package eu.buney.interpose
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
@@ -17,6 +18,7 @@ import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -30,7 +32,8 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * How the recorded traffic is handed out — what a collector sees, and what it may not break.
+ * How the recorded traffic is handed out — what a collector sees, what [InterposeProxy.clear]
+ * forgets, and what neither may break.
  *
  * Separate from `ProxyFidelityTest` because this is about the recording lifecycle rather
  * than the transport: these would still be worth running on a proxy that only spoke
@@ -79,6 +82,57 @@ class RecordingLifecycleTest {
         // error with its own.
         if (::proxy.isInitialized) proxy.stop()
         if (::origin.isInitialized) origin.shutdown()
+    }
+
+    @Test
+    fun clearForgetsBothLogsAndRecordingContinues() {
+        get("/first")
+        assertTrue(
+            "nothing was recorded, so this proves nothing",
+            proxy.exchanges().isNotEmpty(),
+        )
+        assertTrue(proxy.connections().isNotEmpty())
+
+        proxy.clear()
+
+        assertEquals(
+            "exchanges should be forgotten",
+            emptyList<CapturedExchange>(),
+            proxy.exchanges(),
+        )
+        assertEquals(
+            "connections should be forgotten",
+            emptyList<CapturedConnection>(),
+            proxy.connections(),
+        )
+
+        // The half that a `clear()` written as "stop recording" would get wrong.
+        get("/second")
+        assertEquals(listOf("/second"), proxy.exchanges().map { it.path })
+    }
+
+    /** A clear forgets history; it must not detach a collector already waiting. */
+    @Test
+    fun clearDoesNotStrandARunningCollector() {
+        val waiting = Executors.newSingleThreadExecutor()
+        try {
+            val pending = waiting.submit<CapturedExchange?> {
+                runBlocking {
+                    withTimeout(TIMEOUT_SECONDS.seconds) { proxy.exchangeFlow.first { it.path == "/awaited" } }
+                }
+            }
+            // Let the collector subscribe before the clear.
+            Thread.sleep(SETTLE_MS)
+            proxy.clear()
+
+            get("/awaited")
+
+            val hit = pending.get(TIMEOUT_SECONDS, SECONDS)
+            assertNotNull("the collector was stranded by clear()", hit)
+            assertEquals("/awaited", hit!!.path)
+        } finally {
+            waiting.shutdownNow()
+        }
     }
 
     /** Joining mid-burst: history and live tail meet with no gap and no duplicate. */
@@ -146,6 +200,7 @@ class RecordingLifecycleTest {
     private companion object {
         const val LOOPBACK = "127.0.0.1"
         const val TIMEOUT_SECONDS = 20L
+        const val SETTLE_MS = 500L
         const val BURST = 24
         const val BURST_THREADS = 6
         const val SLOW_REQUESTS = 4

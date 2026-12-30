@@ -73,6 +73,7 @@ public final class eu/buney/interpose/InterposeConfigKt {
 }
 
 public final class eu/buney/interpose/InterposeProxy {
+	public final fun clear ()V
 	public final fun connections ()Ljava/util/List;
 	public final fun exchanges ()Ljava/util/List;
 	public final fun getConnectionFlow ()Lkotlinx/coroutines/flow/Flow;

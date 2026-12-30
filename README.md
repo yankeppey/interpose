@@ -206,6 +206,26 @@ What you get back, per request:
 | `requestBody`, `responseBody` | decoded as UTF-8 for reading; the bytes forwarded upstream are untouched |
 | `clientProtocol`, `upstreamProtocol` | `h2` or `http/1.1`, per leg — assert on these if fidelity matters, because a downgrade is invisible in the contents |
 
+## Clearing between tests
+
+The proxy records for the life of the process, so by the third test `exchanges()` holds the
+first two tests' traffic as well. `InterposeProxy.clear()` starts the log over:
+
+```kotlin
+@Before fun forgetEarlierTraffic() {
+    Interpose.proxyOrNull()?.clear()
+}
+```
+
+`proxyOrNull()` keeps this a no-op when Interpose was not installed. Clearing also frees the
+response bodies, which are buffered whole. It drops what the app sent before the test too,
+`Application.onCreate` included; to keep that and still look only forward, skip what is
+already there: `exchangeFlow.drop(exchanges().size)`.
+
+**It bounds history, not traffic.** A request already in flight is recorded after the clear,
+so work a previous test left running still shows up — clearing resets what was *recorded*,
+but only your test can stop what is *running*.
+
 ## Limits
 
 - **HTTP/3 and QUIC are invisible.** They are UDP; a TCP proxy is structurally blind to

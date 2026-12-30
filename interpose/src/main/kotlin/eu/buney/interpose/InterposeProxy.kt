@@ -1,6 +1,7 @@
 package eu.buney.interpose
 
 import android.util.Log
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -147,10 +148,10 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
         workers.shutdownNow()
     }
 
-    /** Every connection seen so far, intercepted or tunnelled, oldest first. */
+    /** Every connection recorded since the last [clear], intercepted or tunnelled, oldest first. */
     public fun connections(): List<CapturedConnection> = recordedConnections.replayCache
 
-    /** Every request seen so far on an intercepted connection, oldest first. */
+    /** Every request recorded since the last [clear] on an intercepted connection, oldest first. */
     public fun exchanges(): List<CapturedExchange> = recordedExchanges.replayCache
 
     /** [connections], then each new one as it is made. Never completes. */
@@ -162,6 +163,18 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
      * `runTest`, `withTimeout` counts virtual time and expires at once; wait on `Dispatchers.Default`.
      */
     public val exchangeFlow: Flow<CapturedExchange> = recordedExchanges.asSharedFlow()
+
+    /**
+     * Forgets every connection and exchange recorded so far. Recording continues and running
+     * collectors are unaffected; the buffered response bodies a long suite piles up are freed.
+     * It bounds history, not traffic: a request already in flight is recorded after this returns.
+     */
+    // Experimental in name only: unchanged since SharedFlow appeared.
+    @OptIn(ExperimentalCoroutinesApi::class)
+    public fun clear() {
+        recordedConnections.resetReplayCache()
+        recordedExchanges.resetReplayCache()
+    }
 
     private fun acceptLoop(socket: ServerSocket) {
         while (!socket.isClosed) {
