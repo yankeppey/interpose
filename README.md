@@ -13,16 +13,16 @@ process, no `VpnService`.
 
 It keeps HTTP/2.
 
-> ## ⚠️ Experimental — `0.1.0`
+> ## ⚠️ Experimental — `0.2.0`
 >
-> First release. **There are no API-stability guarantees** — anything here may change or be
+> **There are no API-stability guarantees** — anything here may change or be
 > removed between versions, without deprecation. The blast radius is a test suite rather
 > than a shipped app, since this is a test-scope dependency that cannot reach a release
 > build; the part most likely to move is the HTTP/2 path, which drives
 > `okhttp3.internal.http2` and so inherits that API's lack of any compatibility promise.
 
 ```kotlin
-androidTestImplementation("eu.buney.interpose:interpose-android:0.1.0")
+androidTestImplementation("eu.buney.interpose:interpose-android:0.2.0")
 ```
 
 ```kotlin
