@@ -13,6 +13,7 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import okio.BufferedSink
@@ -27,6 +28,7 @@ import org.junit.runner.RunWith
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.SECONDS
@@ -313,6 +315,33 @@ class ProxyFidelityTest {
         // Tunnelled means the proxy never handshook, so it has no ALPN result to report.
         assertEquals(null, connection.clientProtocol)
         assertTrue("A tunnelled host must not yield contents", proxy.exchanges().isEmpty())
+    }
+
+    /** A body that ends where the origin closes must end there for the client too. */
+    @Test
+    fun aCleartextBodyEndedByCloseArrivesWhenTheOriginCloses() {
+        val plain = MockWebServer().apply { start(InetAddress.getByName(LOOPBACK), 0) }
+        try {
+            plain.enqueue(
+                MockResponse().setBody("until-close").removeHeader("Content-Length")
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+            )
+            startProxy()
+
+            // A raw socket: OkHttp would refuse cleartext here, and reading to EOF is the point.
+            val response = Socket(LOOPBACK, proxy.port).use { socket ->
+                socket.soTimeout = (TIMEOUT_SECONDS * 1000).toInt()
+                socket.getOutputStream().write(
+                    "GET http://$LOOPBACK:${plain.port}/v1/stream HTTP/1.1\r\nHost: $LOOPBACK\r\n\r\n"
+                        .toByteArray()
+                )
+                socket.getInputStream().readBytes().toString(Charsets.ISO_8859_1)
+            }
+
+            assertTrue("Got: $response", response.endsWith("\r\n\r\nuntil-close"))
+        } finally {
+            plain.shutdown()
+        }
     }
 
     /** Intercepting without a CA is a configuration error, and says so. */

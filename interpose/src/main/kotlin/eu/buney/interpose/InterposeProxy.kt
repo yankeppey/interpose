@@ -9,7 +9,6 @@ import okhttp3.Protocol
 import okhttp3.internal.http2.Http2Connection
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -200,9 +199,9 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
             if (parts.size < 3) return
 
             handedOff = if (parts[0].equals("CONNECT", ignoreCase = true)) {
-                connect(client, input, parts[1], requestLine)
+                connect(client, parts[1], requestLine)
             } else {
-                forwardCleartext(client, input, parts[1], requestLine, headerBytes)
+                forwardCleartext(client, parts[1], requestLine, headerBytes)
                 false
             }
         } catch (e: Exception) {
@@ -217,7 +216,6 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
     /** Returns true if ownership of [client] moved to something that outlives this call. */
     private fun connect(
         client: Socket,
-        input: InputStream,
         target: String,
         requestLine: String,
     ): Boolean {
@@ -233,14 +231,7 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
 
         if (intercept) return interceptTls(client, host, port, connection)
 
-        Socket(host, port).use { upstreamSocket ->
-            relay(
-                input,
-                upstreamSocket.getOutputStream(),
-                upstreamSocket.getInputStream(),
-                client.getOutputStream(),
-            )
-        }
+        Socket(host, port).use { upstream -> relay(client, upstream) }
         return false
     }
 
@@ -292,7 +283,6 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
 
     private fun forwardCleartext(
         client: Socket,
-        input: InputStream,
         target: String,
         requestLine: String,
         headerBytes: ByteArray,
@@ -303,45 +293,24 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
         val port = authority.substringAfter(':', "$HTTP_PORT").toIntOrNull() ?: HTTP_PORT
         record(CapturedConnection(host, port, requestLine, intercepted = false, atMs = now()))
 
-        Socket(host, port).use { upstreamSocket ->
-            upstreamSocket.getOutputStream().apply {
-                write("$requestLine\r\n".toByteArray())
-                write(headerBytes)
-                flush()
-            }
-            relay(
-                input,
-                upstreamSocket.getOutputStream(),
-                upstreamSocket.getInputStream(),
-                client.getOutputStream(),
-            )
+        Socket(host, port).use { upstream ->
+            upstream.getOutputStream().write("$requestLine\r\n".toByteArray(HEADER_CHARSET) + headerBytes)
+            relay(client, upstream)
         }
     }
 
-    /** Pumps both directions until either side closes. */
-    private fun relay(
-        clientIn: InputStream,
-        upstreamOut: OutputStream,
-        upstreamIn: InputStream,
-        clientOut: OutputStream,
-    ) {
-        val up = workers.submit { copy(clientIn, upstreamOut) }
-        copy(upstreamIn, clientOut)
+    /** Pumps both directions, each until its sender is done. */
+    private fun relay(client: Socket, upstream: Socket) {
+        val up = workers.submit { pump(client, upstream) }
+        pump(upstream, client)
         up.get(RELAY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
     }
 
-    private fun copy(from: InputStream, to: OutputStream) {
-        try {
-            val buffer = ByteArray(BUFFER_BYTES)
-            while (true) {
-                val read = from.read(buffer)
-                if (read == -1) break
-                to.write(buffer, 0, read)
-                to.flush()
-            }
-        } catch (_: Exception) {
-            // Either end closing mid-relay is the normal way a connection ends.
-        }
+    /** Copies until [from] ends, then passes the end on: a body may be delimited by it. */
+    private fun pump(from: Socket, to: Socket) {
+        // Either end resetting mid-relay is a normal way for a connection to end.
+        runCatching { from.getInputStream().copyTo(to.getOutputStream(), BUFFER_BYTES) }
+        runCatching { to.shutdownOutput() }
     }
 
     private fun record(connection: CapturedConnection): CapturedConnection {
@@ -370,7 +339,7 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
             val c = input.read()
             if (c == -1) return line.takeIf { it.isNotEmpty() }?.toString()
             if (c == '\n'.code) return line.toString().removeSuffix("\r")
-            line.append(c.toChar())
+            line.append(c.toChar()) // Latin-1: one char per byte, so forwarding is exact.
             if (line.length > MAX_LINE_BYTES) return line.toString()
         }
     }
@@ -383,7 +352,7 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
             out.append(line).append("\r\n")
             if (line.isEmpty()) break
         }
-        return out.toString().toByteArray()
+        return out.toString().toByteArray(HEADER_CHARSET)
     }
 
     private fun now() = System.currentTimeMillis()
@@ -403,5 +372,6 @@ public class InterposeProxy internal constructor(config: InterposeConfig) {
         val HTTPS_PORT = 443
         val HTTP_PORT = 80
         val ESTABLISHED = "HTTP/1.1 200 Connection Established\r\n\r\n"
+        val HEADER_CHARSET = Charsets.ISO_8859_1
     }
 }
